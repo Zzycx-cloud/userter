@@ -28,7 +28,6 @@ from telethon.tl.types import (
 
 load_dotenv()
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID_RAW = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
@@ -330,11 +329,6 @@ def build_user_client(api_id: int, api_hash: str) -> TelegramClient:
     return TelegramClient(session, api_id, api_hash)
 
 
-def build_bot_client(api_id: int, api_hash: str) -> TelegramClient:
-    bot_session_name = f"{SESSION_NAME}_bot"
-    return TelegramClient(bot_session_name, api_id, api_hash)
-
-
 async def start_health_server() -> Optional[asyncio.AbstractServer]:
     """Starts a minimal asyncio HTTP health server for Render Web Service compatibility."""
     try:
@@ -369,65 +363,11 @@ async def start_health_server() -> Optional[asyncio.AbstractServer]:
     return server
 
 
-def register_bot_handlers(
-    bot_client: TelegramClient,
+def register_userbot_handlers(
     user_client: TelegramClient,
     allowed_user_ids: Set[int],
 ) -> None:
-    """Handles /start and group links/IDs sent directly to the BotFather bot."""
-
-    @bot_client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
-    async def on_start(event: events.NewMessage.Event) -> None:
-        sender_id = event.sender_id
-        if allowed_user_ids and sender_id not in allowed_user_ids:
-            await event.reply("You are not authorized to use this bot.")
-            return
-
-        await event.reply(
-            "Assalomu alaykum! Guruh havolasini (t.me/+... yoki t.me/username), "
-            "@username ni yoki chat ID (-100...) ni yuboring.\n"
-            "Men guruh a’zolarini 100 tadan (1-100, 101-200...) va adminlarning ID sini chiqarib beraman."
-        )
-
-    @bot_client.on(events.NewMessage(incoming=True))
-    async def on_bot_message(event: events.NewMessage.Event) -> None:
-        text = (event.raw_text or "").strip()
-        if not text or text.startswith("/start"):
-            return
-
-        sender_id = event.sender_id
-        if allowed_user_ids and sender_id not in allowed_user_ids:
-            await event.reply("You are not authorized to use this bot.")
-            return
-
-        try:
-            parse_target_input(text)
-        except ValueError:
-            await event.reply(
-                "Noto‘g‘ri format. Guruh havolasi (t.me/+...), @username yoki -100... ID yuboring."
-            )
-            return
-
-        async with processing_lock:
-            status_msg = await event.reply("Guruh ma’lumotlari yig‘ilmoqda, kuting...")
-            try:
-                output = await collect_group_data(user_client, text)
-                print("\n" + output)
-                await send_output_to_event(event, output)
-            except Exception as exc:
-                await event.reply(f"Xatolik: {exc}")
-            finally:
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
-
-
-def register_user_fallback_handler(
-    user_client: TelegramClient,
-    allowed_user_ids: Set[int],
-) -> None:
-    """Fallback listener on the user account (e.g. Saved Messages) when BOT_TOKEN is not set."""
+    """Listens directly on the connected Telegram user account (e.g. Saved Messages)."""
 
     @user_client.on(events.NewMessage(incoming=True, outgoing=True))
     async def on_user_message(event: events.NewMessage.Event) -> None:
@@ -435,7 +375,14 @@ def register_user_fallback_handler(
         if not text:
             return
 
-        if text.startswith("1-100") or text.startswith("No member usernames found.") or text.startswith("adminlar id"):
+        # Avoid reacting to the userbot's own status/result messages
+        if (
+            text.startswith("1-100")
+            or text.startswith("No member usernames found.")
+            or text.startswith("adminlar id")
+            or text.startswith("Userbot faol!")
+            or text.startswith("Guruh ma’lumotlari yig‘ilmoqda")
+        ):
             return
 
         sender_id = event.sender_id
@@ -443,8 +390,17 @@ def register_user_fallback_handler(
             if sender_id not in allowed_user_ids:
                 return
         else:
+            # By default, react to messages sent by your own connected account (e.g. Saved Messages)
             if not event.out:
                 return
+
+        if re.fullmatch(r"/start(?:@\w+)?", text):
+            await event.reply(
+                "Userbot faol! Guruh havolasini (t.me/+... yoki t.me/username), "
+                "@username ni yoki chat ID (-100...) ni yuboring.\n"
+                "Men guruh a’zolarini 100 tadan (1-100, 101-200...) va adminlarning ID sini chiqarib beraman."
+            )
+            return
 
         try:
             parse_target_input(text)
@@ -477,25 +433,14 @@ async def main() -> None:
 
     health_server = await start_health_server()
     user_client = build_user_client(api_id, api_hash)
-    bot_client: Optional[TelegramClient] = None
 
+    register_userbot_handlers(user_client, allowed_user_ids)
+
+    await user_client.start()
+    print("[Userbot] Connected with user account. Send /start or a group link/ID in Saved Messages.")
     try:
-        await user_client.start()
-        print("[Userbot] User session connected.")
-
-        if BOT_TOKEN:
-            bot_client = build_bot_client(api_id, api_hash)
-            register_bot_handlers(bot_client, user_client, allowed_user_ids)
-            await bot_client.start(bot_token=BOT_TOKEN)
-            print("[Bot] BotFather bot started. Send /start or a group link/ID in the bot chat.")
-            await bot_client.run_until_disconnected()
-        else:
-            register_user_fallback_handler(user_client, allowed_user_ids)
-            print("[Userbot] BOT_TOKEN not set. Send a group link/ID in Saved Messages.")
-            await user_client.run_until_disconnected()
+        await user_client.run_until_disconnected()
     finally:
-        if bot_client is not None:
-            await bot_client.disconnect()
         await user_client.disconnect()
         if health_server is not None:
             health_server.close()
