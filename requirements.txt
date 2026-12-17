@@ -1,6 +1,2 @@
-aiogram>=3.13,<4
-Telethon>=1.37,<2
-aiosqlite>=0.20,<1
-cryptography>=43,<47
-python-dotenv>=1.0,<2
-aiohttp>=3.10,<4
+telethon==1.36.0
+python-dotenv==1.0.1

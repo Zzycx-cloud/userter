@@ -1,187 +1,284 @@
-"""Render entry point: HTTP health checks, Aiogram polling and Telethon lifecycle."""
-
-from __future__ import annotations
-
 import asyncio
-from datetime import timedelta
-from typing import Any
+import os
+import re
+from typing import List, Tuple
+from dotenv import load_dotenv
+from telethon import TelegramClient
+from telethon.errors import (
+    ChannelPrivateError,
+    ChatAdminRequiredError,
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    UserAlreadyParticipantError,
+)
+from telethon.tl.functions.channels import GetParticipantsRequest, JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.types import (
+    Channel,
+    ChannelParticipantsAdmins,
+    ChannelParticipantsSearch,
+    Chat,
+    ChatParticipantAdmin,
+    ChatParticipantCreator,
+    User,
+)
 
-from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiohttp import web
+load_dotenv()
 
-from accounts import AccountService
-from config import Settings, load_settings
-from database import Database
-from handlers import accounts as accounts_handlers
-from handlers import admin, common, groups, lookup as lookup_handlers, settings as settings_handlers
-from handlers import chat_analysis, text_input
-from handlers.common import AccessMiddleware
-from permissions import PermissionService
-from services.group_service import GroupService
-from services.chat_analyzer import ChatAnalyzer
-from services.lookup_service import LookupService
-from services.ui_state import UiStateService
-from utils.crypto import SessionCipher
-from utils.logger import get_logger, setup_logging
-from utils.time_utils import to_iso, utcnow
-from userbot import AccountManager
-
-logger = get_logger("main")
-DATABASE_KEY = web.AppKey("db", Database)
+API_ID_RAW = os.getenv("API_ID", "").strip()
+API_HASH = os.getenv("API_HASH", "").strip()
+SESSION_NAME = os.getenv("SESSION_NAME", "userbot_session").strip() or "userbot_session"
 
 
-async def _health(request: web.Request) -> web.Response:
-    db = request.app[DATABASE_KEY]
-    try:
-        healthy = await db.ping()
-    except Exception as exc:
-        logger.error("Health check database query failed: %s", type(exc).__name__)
-        healthy = False
-    return web.Response(
-        text="ok" if healthy else "database unavailable",
-        status=200 if healthy else 503,
-        content_type="text/plain",
+def validate_config() -> Tuple[int, str]:
+    if not API_ID_RAW.isdigit():
+        raise ValueError("API_ID must be a valid integer in .env")
+    if not API_HASH:
+        raise ValueError("API_HASH is missing in .env")
+    return int(API_ID_RAW), API_HASH
+
+
+def parse_target_input(raw_input: str) -> Tuple[str, object]:
+    """Parses an invite hash, public username/URL, or numeric chat ID."""
+    value = raw_input.strip()
+    if not value:
+        raise ValueError("Target group input cannot be empty.")
+
+    plus_match = re.search(
+        r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/\+([A-Za-z0-9_-]+)",
+        value,
     )
+    if plus_match:
+        return "invite", plus_match.group(1)
+
+    joinchat_match = re.search(
+        r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/joinchat/([A-Za-z0-9_-]+)",
+        value,
+    )
+    if joinchat_match:
+        return "invite", joinchat_match.group(1)
+
+    if re.fullmatch(r"-?\d+", value):
+        return "id", int(value)
+
+    url_user_match = re.search(
+        r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]{5,})",
+        value,
+    )
+    if url_user_match:
+        return "username", url_user_match.group(1)
+
+    if value.startswith("@"):
+        username = value[1:].strip()
+        if not username:
+            raise ValueError("Username after '@' cannot be empty.")
+        return "username", username
+
+    if re.fullmatch(r"[A-Za-z0-9_]{5,}", value):
+        return "username", value
+
+    raise ValueError(f"Unrecognized group link, username, or ID format: {raw_input}")
 
 
-async def _start_health_server(settings: Settings, db: Database) -> web.AppRunner:
-    app = web.Application()
-    app[DATABASE_KEY] = db
-    app.router.add_get("/", _health)
-    app.router.add_get("/health", _health)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, host=settings.host, port=settings.port)
-    await site.start()
-    logger.info("Health server listening on %s:%s", settings.host, settings.port)
-    return runner
+async def resolve_and_join_group(client: TelegramClient, raw_input: str):
+    """Resolves the target group and joins it if the account is not already a member."""
+    kind, parsed = parse_target_input(raw_input)
 
-
-async def _maintenance_loop(stop_event: asyncio.Event, db: Database, settings: Settings) -> None:
-    next_backup = asyncio.get_running_loop().time()
-    while not stop_event.is_set():
+    if kind == "invite":
+        invite_hash = str(parsed)
         try:
-            await db.prune_logs(to_iso(utcnow() - timedelta(days=settings.log_retention_days)))
-            await db.prune_operations(to_iso(utcnow() - timedelta(days=settings.operation_retention_days)))
-            await db.checkpoint()
-            now = asyncio.get_running_loop().time()
-            if now >= next_backup:
-                path = await db.backup(settings.backup_dir)
-                if path:
-                    logger.info("Database backup created: %s", path)
-                next_backup = now + settings.backup_interval
-        except Exception as exc:
-            logger.exception("Periodic database maintenance failed: %s", type(exc).__name__)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=settings.maintenance_interval)
-        except asyncio.TimeoutError:
-            continue
+            updates = await client(ImportChatInviteRequest(invite_hash))
+            if hasattr(updates, "chats") and updates.chats:
+                return updates.chats[0]
+            return await client.get_entity(f"https://t.me/+{invite_hash}")
+        except UserAlreadyParticipantError:
+            try:
+                return await client.get_entity(f"https://t.me/+{invite_hash}")
+            except Exception as exc:
+                raise RuntimeError(
+                    "Already a member of this private group, but could not resolve entity directly. "
+                    "Try passing the numeric chat ID (-100...) instead."
+                ) from exc
+        except (InviteHashInvalidError, InviteHashExpiredError) as exc:
+            raise RuntimeError("Invite link is invalid or expired.") from exc
+        except FloodWaitError as exc:
+            raise RuntimeError(
+                f"Flood wait triggered while joining group: wait {exc.seconds}s."
+            ) from exc
+
+    entity = await client.get_entity(parsed)
+
+    if isinstance(entity, Channel):
+        if getattr(entity, "left", False) or not getattr(entity, "broadcast", False):
+            try:
+                await client(JoinChannelRequest(entity))
+            except UserAlreadyParticipantError:
+                pass
+            except FloodWaitError as exc:
+                raise RuntimeError(
+                    f"Flood wait triggered while joining channel/group: wait {exc.seconds}s."
+                ) from exc
+    elif isinstance(entity, Chat):
+        if getattr(entity, "migrated_to", None):
+            entity = await client.get_entity(entity.migrated_to)
+
+    return entity
 
 
-async def run() -> None:
-    settings = load_settings()
-    setup_logging(settings.log_level)
-    db = Database(settings.database_path)
-    cipher = SessionCipher(settings.session_encryption_key)
-    manager = AccountManager(db, cipher, settings)
-    permissions = PermissionService(db, session_manager=manager)
-    accounts_service = AccountService(db, manager, cipher, settings)
-    groups_service = GroupService(db, manager)
-    lookup_service = LookupService(
-        db,
-        manager,
-        groups_service,
-        max_items=settings.max_lookup_items,
-        request_delay=settings.request_delay,
-        duplicate_window=settings.duplicate_window,
-    )
-    chat_analyzer = ChatAnalyzer(
-        db,
-        manager,
-        groups_service,
-        settings.backup_dir,
-    )
-    ui_state = UiStateService(db)
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dispatcher = Dispatcher()
-    dispatcher["db"] = db
-    dispatcher["permissions"] = permissions
-    dispatcher["accounts"] = accounts_service
-    dispatcher["groups"] = groups_service
-    dispatcher["lookup"] = lookup_service
-    dispatcher["chat_analyzer"] = chat_analyzer
-    dispatcher["ui_state"] = ui_state
+async def fetch_all_usernames(client: TelegramClient, entity) -> List[str]:
+    """Fetches all member usernames from a group/channel with pagination and FloodWait handling."""
+    usernames: List[str] = []
+    seen_ids = set()
 
-    access_middleware = AccessMiddleware(permissions, db)
-    dispatcher.message.outer_middleware(access_middleware)
-    dispatcher.callback_query.outer_middleware(access_middleware)
-    dispatcher.include_routers(
-        common.router,
-        accounts_handlers.router,
-        groups.router,
-        lookup_handlers.router,
-        chat_analysis.router,
-        settings_handlers.router,
-        admin.router,
-        text_input.router,
-    )
+    if isinstance(entity, Channel):
+        offset = 0
+        limit = 200
+        while True:
+            try:
+                result = await client(
+                    GetParticipantsRequest(
+                        channel=entity,
+                        filter=ChannelParticipantsSearch(""),
+                        offset=offset,
+                        limit=limit,
+                        hash=0,
+                    )
+                )
+            except FloodWaitError as exc:
+                print(f"[FloodWait] Sleeping for {exc.seconds} seconds while fetching members...")
+                await asyncio.sleep(exc.seconds + 1)
+                continue
+            except ChatAdminRequiredError as exc:
+                raise RuntimeError("Admin or required permissions needed to list participants.") from exc
+            except ChannelPrivateError as exc:
+                raise RuntimeError("Cannot access participants: group/channel is private or restricted.") from exc
 
-    stop_event = asyncio.Event()
-    refresh_task: asyncio.Task[Any] | None = None
-    maintenance_task: asyncio.Task[Any] | None = None
-    health_runner: web.AppRunner | None = None
-    database_ready = False
+            if not result.users:
+                break
+
+            new_in_batch = 0
+            for user in result.users:
+                if isinstance(user, User) and user.id not in seen_ids:
+                    seen_ids.add(user.id)
+                    new_in_batch += 1
+                    if user.username:
+                        usernames.append(f"@{user.username}")
+
+            if new_in_batch == 0 or len(result.users) < limit:
+                break
+
+            offset += len(result.users)
+    else:
+        async for user in client.iter_participants(entity):
+            if isinstance(user, User) and user.id not in seen_ids:
+                seen_ids.add(user.id)
+                if user.username:
+                    usernames.append(f"@{user.username}")
+
+    return usernames
+
+
+async def fetch_admin_ids(client: TelegramClient, entity) -> List[int]:
+    """Fetches numeric IDs of administrators in the target group/channel."""
+    admin_ids: List[int] = []
+    seen_ids = set()
+
+    if isinstance(entity, Channel):
+        offset = 0
+        limit = 200
+        while True:
+            try:
+                result = await client(
+                    GetParticipantsRequest(
+                        channel=entity,
+                        filter=ChannelParticipantsAdmins(),
+                        offset=offset,
+                        limit=limit,
+                        hash=0,
+                    )
+                )
+            except FloodWaitError as exc:
+                print(f"[FloodWait] Sleeping for {exc.seconds} seconds while fetching admins...")
+                await asyncio.sleep(exc.seconds + 1)
+                continue
+            except ChannelPrivateError as exc:
+                raise RuntimeError("Cannot access admins: group/channel is private or restricted.") from exc
+
+            if not result.users:
+                break
+
+            new_in_batch = 0
+            for user in result.users:
+                if isinstance(user, User) and user.id not in seen_ids:
+                    seen_ids.add(user.id)
+                    admin_ids.append(user.id)
+                    new_in_batch += 1
+
+            if new_in_batch == 0 or len(result.users) < limit:
+                break
+
+            offset += len(result.users)
+    else:
+        full_chat = await client.get_participants(entity, aggressive=True)
+        for participant in full_chat:
+            p_obj = getattr(participant, "participant", None)
+            if isinstance(p_obj, (ChatParticipantCreator, ChatParticipantAdmin)):
+                uid = getattr(participant, "id", None)
+                if isinstance(uid, int) and uid not in seen_ids:
+                    seen_ids.add(uid)
+                    admin_ids.append(uid)
+
+    return admin_ids
+
+
+def format_chunks_of_100(usernames: List[str], chunk_size: int = 100) -> str:
+    """Formats usernames into numbered ranges of 100 (1-100, 101-200, ...)."""
+    if not usernames:
+        return "No member usernames found."
+
+    sections: List[str] = []
+    total = len(usernames)
+    for start in range(0, total, chunk_size):
+        chunk = usernames[start : start + chunk_size]
+        range_start = start + 1
+        range_end = start + len(chunk)
+        header = f"{range_start}-{range_end}"
+        body = "\n".join(chunk)
+        sections.append(f"{header}\n{body}")
+
+    return "\n\n".join(sections)
+
+
+def format_admin_ids(admin_ids: List[int]) -> str:
+    """Formats administrator numeric IDs cleanly, one per line."""
+    lines = ["adminlar id"] + [str(uid) for uid in admin_ids]
+    return "\n".join(lines)
+
+
+async def collect_group_data(client: TelegramClient, raw_input: str) -> str:
+    entity = await resolve_and_join_group(client, raw_input)
+    usernames = await fetch_all_usernames(client, entity)
+    admin_ids = await fetch_admin_ids(client, entity)
+
+    members_output = format_chunks_of_100(usernames, chunk_size=100)
+    admins_output = format_admin_ids(admin_ids)
+
+    return f"{members_output}\n\n{admins_output}"
+
+
+async def main() -> None:
+    api_id, api_hash = validate_config()
+    client = TelegramClient(SESSION_NAME, api_id, api_hash)
+
+    await client.start()
     try:
-        await db.initialize()
-        database_ready = True
-        interrupted = await db.fail_running_operations("Operatsiya server qayta ishga tushgani uchun to‘xtatildi.")
-        if interrupted:
-            logger.warning("Marked %s interrupted operations as failed", interrupted)
-        await manager.initialize()
-        health_runner = await _start_health_server(settings, db)
-        refresh_task = asyncio.create_task(manager.refresh_loop(stop_event), name="account-reconnect")
-        maintenance_task = asyncio.create_task(
-            _maintenance_loop(stop_event, db, settings),
-            name="database-maintenance",
-        )
-        await dispatcher.start_polling(
-            bot,
-            allowed_updates=dispatcher.resolve_used_update_types(),
-            close_bot_session=False,
-        )
+        raw_input = input("Enter group invite link, @username, or chat ID (-100...): ").strip()
+        output = await collect_group_data(client, raw_input)
+        print("\n" + output)
     finally:
-        stop_event.set()
-        background = [task for task in (refresh_task, maintenance_task) if task is not None]
-        for task in background:
-            task.cancel()
-        if background:
-            await asyncio.gather(*background, return_exceptions=True)
-        if database_ready:
-            try:
-                await db.fail_running_operations("Operatsiya server to‘xtagani uchun yakunlandi.")
-            except Exception:
-                logger.exception("Could not finalize running operations during shutdown")
-            try:
-                await manager.shutdown()
-            except Exception:
-                logger.exception("Telethon clients did not shut down cleanly")
-            try:
-                await db.checkpoint()
-                await db.backup(settings.backup_dir)
-            except Exception:
-                logger.exception("Final database checkpoint or backup failed")
-        if health_runner is not None:
-            try:
-                await health_runner.cleanup()
-            except Exception:
-                logger.exception("Health server shutdown failed")
-        await bot.session.close()
+        await client.disconnect()
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    asyncio.run(main())
