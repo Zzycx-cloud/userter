@@ -28,11 +28,11 @@ from telethon.tl.types import (
 
 load_dotenv()
 
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID_RAW = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 SESSION_NAME = os.getenv("SESSION_NAME", "userbot_session").strip() or "userbot_session"
-TARGET_GROUP_ENV = os.getenv("TARGET_GROUP", "").strip()
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 HOST = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
 PORT_RAW = os.getenv("PORT", "10000").strip()
@@ -102,20 +102,20 @@ def parse_target_input(raw_input: str) -> Tuple[str, object]:
     raise ValueError(f"Unrecognized group link, username, or ID format: {raw_input}")
 
 
-async def resolve_and_join_group(client: TelegramClient, raw_input: str):
-    """Resolves the target group and joins it if the account is not already a member."""
+async def resolve_and_join_group(user_client: TelegramClient, raw_input: str):
+    """Resolves the target group and joins it if the user account is not already a member."""
     kind, parsed = parse_target_input(raw_input)
 
     if kind == "invite":
         invite_hash = str(parsed)
         try:
-            updates = await client(ImportChatInviteRequest(invite_hash))
+            updates = await user_client(ImportChatInviteRequest(invite_hash))
             if hasattr(updates, "chats") and updates.chats:
                 return updates.chats[0]
-            return await client.get_entity(f"https://t.me/+{invite_hash}")
+            return await user_client.get_entity(f"https://t.me/+{invite_hash}")
         except UserAlreadyParticipantError:
             try:
-                return await client.get_entity(f"https://t.me/+{invite_hash}")
+                return await user_client.get_entity(f"https://t.me/+{invite_hash}")
             except Exception as exc:
                 raise RuntimeError(
                     "Already a member of this private group, but could not resolve entity directly. "
@@ -128,12 +128,12 @@ async def resolve_and_join_group(client: TelegramClient, raw_input: str):
                 f"Flood wait triggered while joining group: wait {exc.seconds}s."
             ) from exc
 
-    entity = await client.get_entity(parsed)
+    entity = await user_client.get_entity(parsed)
 
     if isinstance(entity, Channel):
         if getattr(entity, "left", False) or not getattr(entity, "broadcast", False):
             try:
-                await client(JoinChannelRequest(entity))
+                await user_client(JoinChannelRequest(entity))
             except UserAlreadyParticipantError:
                 pass
             except FloodWaitError as exc:
@@ -142,12 +142,12 @@ async def resolve_and_join_group(client: TelegramClient, raw_input: str):
                 ) from exc
     elif isinstance(entity, Chat):
         if getattr(entity, "migrated_to", None):
-            entity = await client.get_entity(entity.migrated_to)
+            entity = await user_client.get_entity(entity.migrated_to)
 
     return entity
 
 
-async def fetch_all_usernames(client: TelegramClient, entity) -> List[str]:
+async def fetch_all_usernames(user_client: TelegramClient, entity) -> List[str]:
     """Fetches all member usernames from a group/channel with pagination and FloodWait handling."""
     usernames: List[str] = []
     seen_ids = set()
@@ -157,7 +157,7 @@ async def fetch_all_usernames(client: TelegramClient, entity) -> List[str]:
         limit = 200
         while True:
             try:
-                result = await client(
+                result = await user_client(
                     GetParticipantsRequest(
                         channel=entity,
                         filter=ChannelParticipantsSearch(""),
@@ -191,7 +191,7 @@ async def fetch_all_usernames(client: TelegramClient, entity) -> List[str]:
 
             offset += len(result.users)
     else:
-        async for user in client.iter_participants(entity):
+        async for user in user_client.iter_participants(entity):
             if isinstance(user, User) and user.id not in seen_ids:
                 seen_ids.add(user.id)
                 if user.username:
@@ -200,7 +200,7 @@ async def fetch_all_usernames(client: TelegramClient, entity) -> List[str]:
     return usernames
 
 
-async def fetch_admin_ids(client: TelegramClient, entity) -> List[int]:
+async def fetch_admin_ids(user_client: TelegramClient, entity) -> List[int]:
     """Fetches numeric IDs of administrators in the target group/channel."""
     admin_ids: List[int] = []
     seen_ids = set()
@@ -210,7 +210,7 @@ async def fetch_admin_ids(client: TelegramClient, entity) -> List[int]:
         limit = 200
         while True:
             try:
-                result = await client(
+                result = await user_client(
                     GetParticipantsRequest(
                         channel=entity,
                         filter=ChannelParticipantsAdmins(),
@@ -241,7 +241,7 @@ async def fetch_admin_ids(client: TelegramClient, entity) -> List[int]:
 
             offset += len(result.users)
     else:
-        full_chat = await client.get_participants(entity, aggressive=True)
+        full_chat = await user_client.get_participants(entity, aggressive=True)
         for participant in full_chat:
             p_obj = getattr(participant, "participant", None)
             if isinstance(p_obj, (ChatParticipantCreator, ChatParticipantAdmin)):
@@ -277,10 +277,10 @@ def format_admin_ids(admin_ids: List[int]) -> str:
     return "\n".join(lines)
 
 
-async def collect_group_data(client: TelegramClient, raw_input: str) -> str:
-    entity = await resolve_and_join_group(client, raw_input)
-    usernames = await fetch_all_usernames(client, entity)
-    admin_ids = await fetch_admin_ids(client, entity)
+async def collect_group_data(user_client: TelegramClient, raw_input: str) -> str:
+    entity = await resolve_and_join_group(user_client, raw_input)
+    usernames = await fetch_all_usernames(user_client, entity)
+    admin_ids = await fetch_admin_ids(user_client, entity)
 
     members_output = format_chunks_of_100(usernames, chunk_size=100)
     admins_output = format_admin_ids(admin_ids)
@@ -325,9 +325,14 @@ async def send_output_to_event(event: events.NewMessage.Event, output: str) -> N
         await event.reply(part)
 
 
-def build_client(api_id: int, api_hash: str) -> TelegramClient:
+def build_user_client(api_id: int, api_hash: str) -> TelegramClient:
     session = StringSession(SESSION_STRING) if SESSION_STRING else SESSION_NAME
     return TelegramClient(session, api_id, api_hash)
+
+
+def build_bot_client(api_id: int, api_hash: str) -> TelegramClient:
+    bot_session_name = f"{SESSION_NAME}_bot"
+    return TelegramClient(bot_session_name, api_id, api_hash)
 
 
 async def start_health_server() -> Optional[asyncio.AbstractServer]:
@@ -364,16 +369,72 @@ async def start_health_server() -> Optional[asyncio.AbstractServer]:
     return server
 
 
-def register_message_handler(client: TelegramClient, allowed_user_ids: Set[int]) -> None:
-    """Listens for incoming messages containing a group link, @username, or chat ID."""
+def register_bot_handlers(
+    bot_client: TelegramClient,
+    user_client: TelegramClient,
+    allowed_user_ids: Set[int],
+) -> None:
+    """Handles /start and group links/IDs sent directly to the BotFather bot."""
 
-    @client.on(events.NewMessage(incoming=True, outgoing=True))
-    async def on_message(event: events.NewMessage.Event) -> None:
+    @bot_client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
+    async def on_start(event: events.NewMessage.Event) -> None:
+        sender_id = event.sender_id
+        if allowed_user_ids and sender_id not in allowed_user_ids:
+            await event.reply("You are not authorized to use this bot.")
+            return
+
+        await event.reply(
+            "Assalomu alaykum! Guruh havolasini (t.me/+... yoki t.me/username), "
+            "@username ni yoki chat ID (-100...) ni yuboring.\n"
+            "Men guruh a’zolarini 100 tadan (1-100, 101-200...) va adminlarning ID sini chiqarib beraman."
+        )
+
+    @bot_client.on(events.NewMessage(incoming=True))
+    async def on_bot_message(event: events.NewMessage.Event) -> None:
+        text = (event.raw_text or "").strip()
+        if not text or text.startswith("/start"):
+            return
+
+        sender_id = event.sender_id
+        if allowed_user_ids and sender_id not in allowed_user_ids:
+            await event.reply("You are not authorized to use this bot.")
+            return
+
+        try:
+            parse_target_input(text)
+        except ValueError:
+            await event.reply(
+                "Noto‘g‘ri format. Guruh havolasi (t.me/+...), @username yoki -100... ID yuboring."
+            )
+            return
+
+        async with processing_lock:
+            status_msg = await event.reply("Guruh ma’lumotlari yig‘ilmoqda, kuting...")
+            try:
+                output = await collect_group_data(user_client, text)
+                print("\n" + output)
+                await send_output_to_event(event, output)
+            except Exception as exc:
+                await event.reply(f"Xatolik: {exc}")
+            finally:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+
+
+def register_user_fallback_handler(
+    user_client: TelegramClient,
+    allowed_user_ids: Set[int],
+) -> None:
+    """Fallback listener on the user account (e.g. Saved Messages) when BOT_TOKEN is not set."""
+
+    @user_client.on(events.NewMessage(incoming=True, outgoing=True))
+    async def on_user_message(event: events.NewMessage.Event) -> None:
         text = (event.raw_text or "").strip()
         if not text:
             return
 
-        # Avoid reacting to the bot's own result replies
         if text.startswith("1-100") or text.startswith("No member usernames found.") or text.startswith("adminlar id"):
             return
 
@@ -382,7 +443,6 @@ def register_message_handler(client: TelegramClient, allowed_user_ids: Set[int])
             if sender_id not in allowed_user_ids:
                 return
         else:
-            # By default, only react to messages sent by the account itself (e.g. Saved Messages)
             if not event.out:
                 return
 
@@ -392,13 +452,13 @@ def register_message_handler(client: TelegramClient, allowed_user_ids: Set[int])
             return
 
         async with processing_lock:
-            status_msg = await event.reply("Collecting members and admins, please wait...")
+            status_msg = await event.reply("Guruh ma’lumotlari yig‘ilmoqda, kuting...")
             try:
-                output = await collect_group_data(client, text)
+                output = await collect_group_data(user_client, text)
                 print("\n" + output)
                 await send_output_to_event(event, output)
             except Exception as exc:
-                await event.reply(f"Error: {exc}")
+                await event.reply(f"Xatolik: {exc}")
             finally:
                 try:
                     await status_msg.delete()
@@ -416,20 +476,27 @@ async def main() -> None:
         )
 
     health_server = await start_health_server()
-    client = build_client(api_id, api_hash)
+    user_client = build_user_client(api_id, api_hash)
+    bot_client: Optional[TelegramClient] = None
 
-    register_message_handler(client, allowed_user_ids)
-
-    await client.start()
-    print("[Userbot] Ready. Send a group invite link, @username, or -100... chat ID in Telegram.")
     try:
-        if TARGET_GROUP_ENV:
-            output = await collect_group_data(client, TARGET_GROUP_ENV)
-            print("\n" + output)
+        await user_client.start()
+        print("[Userbot] User session connected.")
 
-        await client.run_until_disconnected()
+        if BOT_TOKEN:
+            bot_client = build_bot_client(api_id, api_hash)
+            register_bot_handlers(bot_client, user_client, allowed_user_ids)
+            await bot_client.start(bot_token=BOT_TOKEN)
+            print("[Bot] BotFather bot started. Send /start or a group link/ID in the bot chat.")
+            await bot_client.run_until_disconnected()
+        else:
+            register_user_fallback_handler(user_client, allowed_user_ids)
+            print("[Userbot] BOT_TOKEN not set. Send a group link/ID in Saved Messages.")
+            await user_client.run_until_disconnected()
     finally:
-        await client.disconnect()
+        if bot_client is not None:
+            await bot_client.disconnect()
+        await user_client.disconnect()
         if health_server is not None:
             health_server.close()
             await health_server.wait_closed()
