@@ -1,9 +1,10 @@
 import asyncio
 import os
 import re
-from typing import List, Tuple
+import sys
+from typing import List, Optional, Set, Tuple
 from dotenv import load_dotenv
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import (
     ChannelPrivateError,
     ChatAdminRequiredError,
@@ -12,6 +13,7 @@ from telethon.errors import (
     InviteHashInvalidError,
     UserAlreadyParticipantError,
 )
+from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetParticipantsRequest, JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import (
@@ -28,15 +30,34 @@ load_dotenv()
 
 API_ID_RAW = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
+SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 SESSION_NAME = os.getenv("SESSION_NAME", "userbot_session").strip() or "userbot_session"
+TARGET_GROUP_ENV = os.getenv("TARGET_GROUP", "").strip()
+ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
+HOST = os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0"
+PORT_RAW = os.getenv("PORT", "10000").strip()
+
+TELEGRAM_MAX_MESSAGE_LEN = 4000
+processing_lock = asyncio.Lock()
 
 
 def validate_config() -> Tuple[int, str]:
     if not API_ID_RAW.isdigit():
-        raise ValueError("API_ID must be a valid integer in .env")
+        raise ValueError("API_ID must be a valid integer in environment variables or .env")
     if not API_HASH:
-        raise ValueError("API_HASH is missing in .env")
+        raise ValueError("API_HASH is missing in environment variables or .env")
     return int(API_ID_RAW), API_HASH
+
+
+def parse_allowed_user_ids() -> Set[int]:
+    allowed: Set[int] = set()
+    if not ALLOWED_USER_IDS_RAW:
+        return allowed
+    for part in ALLOWED_USER_IDS_RAW.split(","):
+        cleaned = part.strip()
+        if cleaned.lstrip("-").isdigit():
+            allowed.add(int(cleaned))
+    return allowed
 
 
 def parse_target_input(raw_input: str) -> Tuple[str, object]:
@@ -267,17 +288,151 @@ async def collect_group_data(client: TelegramClient, raw_input: str) -> str:
     return f"{members_output}\n\n{admins_output}"
 
 
+def split_message_safely(text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> List[str]:
+    """Splits output cleanly on blank lines or newlines to respect Telegram's 4096-char limit."""
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: List[str] = []
+    current = ""
+    for block in text.split("\n\n"):
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) <= max_len:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(block) <= max_len:
+                current = block
+            else:
+                for line in block.split("\n"):
+                    line_candidate = f"{current}\n{line}" if current else line
+                    if len(line_candidate) <= max_len:
+                        current = line_candidate
+                    else:
+                        if current:
+                            chunks.append(current)
+                        current = line[:max_len]
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def send_output_to_event(event: events.NewMessage.Event, output: str) -> None:
+    for part in split_message_safely(output):
+        await event.reply(part)
+
+
+def build_client(api_id: int, api_hash: str) -> TelegramClient:
+    session = StringSession(SESSION_STRING) if SESSION_STRING else SESSION_NAME
+    return TelegramClient(session, api_id, api_hash)
+
+
+async def start_health_server() -> Optional[asyncio.AbstractServer]:
+    """Starts a minimal asyncio HTTP health server for Render Web Service compatibility."""
+    try:
+        port = int(PORT_RAW)
+    except ValueError:
+        port = 10000
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(1024)
+            body = b"OK"
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(handle_client, HOST, port)
+    print(f"[HealthServer] Listening on http://{HOST}:{port}")
+    return server
+
+
+def register_message_handler(client: TelegramClient, allowed_user_ids: Set[int]) -> None:
+    """Listens for incoming messages containing a group link, @username, or chat ID."""
+
+    @client.on(events.NewMessage(incoming=True, outgoing=True))
+    async def on_message(event: events.NewMessage.Event) -> None:
+        text = (event.raw_text or "").strip()
+        if not text:
+            return
+
+        # Avoid reacting to the bot's own result replies
+        if text.startswith("1-100") or text.startswith("No member usernames found.") or text.startswith("adminlar id"):
+            return
+
+        sender_id = event.sender_id
+        if allowed_user_ids:
+            if sender_id not in allowed_user_ids:
+                return
+        else:
+            # By default, only react to messages sent by the account itself (e.g. Saved Messages)
+            if not event.out:
+                return
+
+        try:
+            parse_target_input(text)
+        except ValueError:
+            return
+
+        async with processing_lock:
+            status_msg = await event.reply("Collecting members and admins, please wait...")
+            try:
+                output = await collect_group_data(client, text)
+                print("\n" + output)
+                await send_output_to_event(event, output)
+            except Exception as exc:
+                await event.reply(f"Error: {exc}")
+            finally:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+
+
 async def main() -> None:
     api_id, api_hash = validate_config()
-    client = TelegramClient(SESSION_NAME, api_id, api_hash)
+    allowed_user_ids = parse_allowed_user_ids()
+
+    if not SESSION_STRING and (not sys.stdin or not sys.stdin.isatty()):
+        raise RuntimeError(
+            "SESSION_STRING is required on headless/cloud servers where interactive phone/code login is unavailable."
+        )
+
+    health_server = await start_health_server()
+    client = build_client(api_id, api_hash)
+
+    register_message_handler(client, allowed_user_ids)
 
     await client.start()
+    print("[Userbot] Ready. Send a group invite link, @username, or -100... chat ID in Telegram.")
     try:
-        raw_input = input("Enter group invite link, @username, or chat ID (-100...): ").strip()
-        output = await collect_group_data(client, raw_input)
-        print("\n" + output)
+        if TARGET_GROUP_ENV:
+            output = await collect_group_data(client, TARGET_GROUP_ENV)
+            print("\n" + output)
+
+        await client.run_until_disconnected()
     finally:
         await client.disconnect()
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
 
 
 if __name__ == "__main__":
